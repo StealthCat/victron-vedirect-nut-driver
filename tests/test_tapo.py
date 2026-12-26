@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from kasa import Credentials, Module
+from kasa import Credentials, Module, UnsupportedEncryptionError
 from kasa.emeterstatus import EmeterStatus
 
 from tapo.tapo_power import monitor, publish
@@ -23,6 +23,21 @@ class TapoTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 publish(self.path, watts)
             self.assertFalse(self.path.exists())
+
+    async def test_unsupported_encryption(self):
+        publish(self.path, 350)
+        error = UnsupportedEncryptionError("private response", encryption_type="TPAP")
+        with (
+            patch("tapo.tapo_power.Discover.discover_single", side_effect=error),
+            patch("tapo.tapo_power.asyncio.sleep", side_effect=asyncio.CancelledError),
+            self.assertLogs(level="WARNING") as logs,
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await monitor("192.0.2.10", Credentials("test", "test"), self.path)
+        self.assertFalse(self.path.exists())
+        self.assertIn("TPAP", logs.output[0])
+        self.assertIn("Third-Party Compatibility", logs.output[0])
+        self.assertNotIn("private response", logs.output[0])
 
     async def test_offline_and_reconnect(self):
         energy = AsyncMock()

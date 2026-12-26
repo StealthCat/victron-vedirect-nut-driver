@@ -7,6 +7,7 @@
 #include <utime.h>
 
 int upsfd, poll_interval, handling_upsdrv_shutdown;
+time_t test_now;
 static const char *path, *fields, *status;
 static char power[32], load[32], source[32];
 static int stale;
@@ -54,7 +55,7 @@ static void sample(const char *text, int age)
     assert(file);
     assert(fputs(text, file) >= 0);
     assert(fclose(file) == 0);
-    times.actime = times.modtime = time(NULL) - age;
+    times.actime = times.modtime = test_now - age;
     assert(utime(path, &times) == 0);
 }
 
@@ -73,23 +74,35 @@ static void check(const char *frame, const char *watts, const char *percent,
 int main(int argc, char **argv)
 {
     const char *discharge = "I\t-10000\r\nV\t12000\r\nP\t-150";
+    const char *history = "H1\t-82000\r\nH2\t-10000\r\nH3\t-60000";
     const char *bad[] = {"", "123", "-1\n", "nan\n", "10\n20\n", "99999999999999999999\n"};
     size_t i;
     assert(argc == 2);
+    test_now = time(NULL);
     upsdrv_initups();
     check(discharge, "150.0", "7.5", "", "OB");
     path = argv[1];
     upsdrv_initups();
     check(discharge, "150.0", "7.5", "victron", "OB");
+    check(history, "150.0", "7.5", "victron", "OB");
+    test_now += 4;
+    check(history, "150.0", "7.5", "victron", "OB");
+    test_now++;
+    check(history, "", "", "unavailable", "OB");
     sample("500000\n", 0);
     check("I\t1000", "500.0", "25.0", "tapo", "OL");
+    assert(remove(path) == 0);
+    check(history, "0.0", "0.0", "victron", "OL");
+    sample("500000\n", 0);
     check(discharge, "500.0", "25.0", "tapo", "OB");
     assert(remove(path) == 0);
+    check(history, "150.0", "7.5", "victron", "OB");
     check(discharge, "150.0", "7.5", "victron", "OB");
     sample("0\n", 0);
     check(discharge, "0.0", "0.0", "tapo", "OB");
     sample("500000\n", 5);
     check("I\t-10000\r\nV\t12000", "120.0", "6.0", "victron", "OB");
+    check(history, "120.0", "6.0", "victron", "OB");
     sample("500000\n", -60);
     check("I\t1000", "0.0", "0.0", "victron", "OL");
     for (i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
@@ -101,6 +114,7 @@ int main(int argc, char **argv)
     upsdrv_updateinfo();
     assert(stale); /* A live plug must never mask a lost serial feed. */
     assert(remove(path) == 0);
+    check(history, "", "", "unavailable", "OB");
     check("I\t-10000", "", "", "unavailable", "OB");
     puts("Driver power failover tests passed");
     return 0;

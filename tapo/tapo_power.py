@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from kasa import AuthenticationError, Credentials, Discover, Module
+from kasa import AuthenticationError, Credentials, Discover, Module, UnsupportedEncryptionError
 
 
 def publish(path, watts):
@@ -55,7 +55,18 @@ async def monitor(host, credentials, path):
         except Exception as exc:
             # Do not include account details or raw device responses in logs.
             if type(exc) is not last_error:
-                logging.warning("P115 unavailable (%s), retrying", type(exc).__name__)
+                if isinstance(exc, UnsupportedEncryptionError):
+                    scheme = exc.encryption_type
+                    if not (isinstance(scheme, str) and len(scheme) <= 16
+                            and scheme.isascii() and scheme.isalnum()):
+                        scheme = "unknown"
+                    logging.warning(
+                        "P115 unavailable (UnsupportedEncryptionError, %s). "
+                        "Check Me > Third-Party Services > Third-Party Compatibility "
+                        "in the Tapo app. Retrying discovery.", scheme
+                    )
+                else:
+                    logging.warning("P115 unavailable (%s), retrying", type(exc).__name__)
                 last_error = type(exc)
             delay = 60 if isinstance(exc, AuthenticationError) else 3
         finally:

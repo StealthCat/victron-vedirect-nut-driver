@@ -28,8 +28,8 @@
 #include <unistd.h>
 
 #define DRIVER_NAME "Victron SmartShunt VE.Direct driver"
-#define DRIVER_VERSION "0.5.0"
-#define TAPO_EXPIRY_SECONDS 5
+#define DRIVER_VERSION "0.5.1"
+#define POWER_EXPIRY_SECONDS 5
 #define READ_CHUNK 512
 #define READ_INITIAL_ATTEMPTS 12
 #define READ_TIMEOUT_USEC 100000
@@ -46,6 +46,8 @@ static vd_parser_t parser;
 static double current_deadband_a = 0.5;
 static double max_load_watts = 2000.0;
 static const char *tapo_power_file;
+static double last_victron_watts;
+static time_t last_victron_sample;
 static double battery_capacity_ah = 400.0;
 static double battery_actual_capacity_ah = 400.0;
 static int status_inferred = 1;
@@ -131,14 +133,19 @@ static void publish_identity(const vd_parser_t *frame)
     if (pid && *pid) dstate_setinfo("ups.productid", "%s", pid);
 }
 
+static int power_is_fresh(time_t now, time_t sample)
+{
+    return now != (time_t)-1 && sample > 0 && now >= sample &&
+           difftime(now, sample) < POWER_EXPIRY_SECONDS;
+}
+
 /* The helper atomically replaces a local file with decimal milliwatts and LF.
  * Check the opened inode so replacement cannot refresh an older reading. */
-static int read_tapo_watts(double *watts)
+static int read_tapo_watts(time_t now, double *watts)
 {
     struct stat st;
     char buf[16];
     long mw;
-    time_t now;
     int fd = open(tapo_power_file, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return 0;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -148,9 +155,7 @@ static int read_tapo_watts(double *watts)
         return 0;
     }
     close(fd);
-    now = time(NULL);
-    if (now == (time_t)-1 || now < st.st_mtime ||
-        difftime(now, st.st_mtime) >= TAPO_EXPIRY_SECONDS) return 0;
+    if (!power_is_fresh(now, st.st_mtime)) return 0;
     if (buf[st.st_size - 1] != '\n') return 0;
     buf[st.st_size - 1] = '\0';
     if (strspn(buf, "0123456789") != (size_t)st.st_size - 1 ||
@@ -184,17 +189,28 @@ static int victron_watts(const vd_parser_t *frame, double *watts)
 static void publish_load_values(const vd_parser_t *frame)
 {
     double load_w;
-    int from_tapo = tapo_power_file && read_tapo_watts(&load_w);
-    if (!from_tapo && !victron_watts(frame, &load_w)) {
-        if (tapo_power_file) {
+    int have_victron = victron_watts(frame, &load_w);
+    if (tapo_power_file) {
+        time_t now = time(NULL);
+        /* History blocks contain no live watts. Keep the last complete
+         * measurement even while Tapo is active, without refreshing its age. */
+        if (have_victron) {
+            last_victron_watts = load_w;
+            last_victron_sample = now;
+        }
+        if (read_tapo_watts(now, &load_w)) {
+            dstate_setinfo("experimental.power.source", "tapo");
+        } else if (have_victron || power_is_fresh(now, last_victron_sample)) {
+            load_w = last_victron_watts;
+            dstate_setinfo("experimental.power.source", "victron");
+        } else {
             dstate_delinfo("ups.realpower");
             dstate_delinfo("ups.load");
             dstate_setinfo("experimental.power.source", "unavailable");
+            return;
         }
+    } else if (!have_victron) {
         return;
-    }
-    if (tapo_power_file) {
-        dstate_setinfo("experimental.power.source", "%s", from_tapo ? "tapo" : "victron");
     }
     dstate_setinfo("ups.realpower", "%.1f", load_w);
     dstate_setinfo("ups.realpower.nominal", "%.0f", max_load_watts);
@@ -331,6 +347,7 @@ void upsdrv_updateinfo(void)
     if (r <= 0) {
         if (r < 0) upslogx(LOG_WARNING, "VE.Direct serial read failed");
         else upsdebugx(1, "No complete valid VE.Direct block received in polling window");
+        last_victron_sample = 0;
         dstate_datastale();
     }
 }
@@ -382,6 +399,7 @@ void upsdrv_initups(void)
     current_deadband_a = parse_nonnegative_double_or(getval("current_deadband"), 0.5);
     max_load_watts = parse_positive_double_or(getval("max_load_watts"), 2000.0);
     tapo_power_file = getval("tapo_power_file");
+    last_victron_sample = 0;
     battery_capacity_ah = parse_positive_double_or(getval("battery_capacity_ah"), 400.0);
     battery_actual_capacity_ah = parse_positive_double_or(getval("battery_actual_capacity_ah"), battery_capacity_ah);
     publish_raw = testvar("publish_raw") ? 1 : 0;

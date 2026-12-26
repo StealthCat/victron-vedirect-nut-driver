@@ -1,3 +1,14 @@
+Validation performed for v0.5.1
+================================
+1. Reproduced the v0.5.0 power deletion with a checksum-valid history block
+   after live telemetry. The same test passed with the updated driver.
+2. Verified failover from Tapo on a history block, expiry without new power,
+   zero watts, voltage/current fallback and invalidation on serial loss.
+3. Rebuilt Linux objects with the NUT stubs and ran the simulated driver,
+   parser and Python tests on Windows. Confirmed the unsupported encryption
+   warning includes the scheme and omits private exception text.
+4. Physical hardware and an installed NUT daemon remain untested.
+
 Validation performed for v0.5.0
 ================================
 1. Compiled the driver, parser and simulated NUT driver tests for Linux
