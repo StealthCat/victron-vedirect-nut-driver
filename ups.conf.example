@@ -28,9 +28,13 @@
     status_mode = inferred
     current_deadband = 0.5
 
-    # ups.load = battery-side discharge watts / this rating * 100.
+    # ups.load = selected watts / this rating * 100.
     # The driver also publishes ups.realpower and ups.realpower.nominal.
     max_load_watts = 2000
+
+    # Optional Tapo P115 on the AC load. See README for the polling service.
+    # Missing or expired readings automatically fall back to the SmartShunt.
+    # tapo_power_file = /run/victron-tapo/power_mw
 
     # Optional troubleshooting telemetry:
     # publish_raw

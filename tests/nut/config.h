@@ -1,0 +1,1 @@
+/* No generated NUT configuration needed for the test driver. */

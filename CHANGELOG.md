@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Added optional read-only TP-Link Tapo P115 metering for `ups.realpower` and `ups.load`.
+- Added automatic Victron fallback and recovery, with the active source in `experimental.power.source`.
+- Added a separate polling service and tests for timeouts, stale samples, recovery and serial status.
+
 ## 0.4.0
 
 - Fixed serial-buffer data loss after the first valid VE.Direct frame in a read.

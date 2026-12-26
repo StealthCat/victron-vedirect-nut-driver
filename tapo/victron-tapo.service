@@ -1,0 +1,19 @@
+[Unit]
+Description=TP-Link Tapo P115 power readings for victron-vedirect
+After=network.target
+
+[Service]
+User=nut
+RuntimeDirectory=victron-tapo
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/nut/victron-tapo.env
+ExecStart=/opt/victron-tapo/bin/python /opt/victron-tapo/tapo_power.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
