@@ -300,8 +300,9 @@ static void publish_runtime(const vd_parser_t *frame, time_t now, double tapo_w)
     const char *ttg = vd_frame_get(frame, "TTG");
     const char *source = "unavailable";
     long minutes, standard = -1, to_low = -1, core = -1;
+    int parsed_ttg = parse_long_value(ttg, &minutes);
     if (ttg) {
-        native_seconds = parse_long_value(ttg, &minutes) && minutes >= 0 &&
+        native_seconds = parsed_ttg && minutes >= 0 &&
                          minutes <= INT_MAX / 60 ? minutes * 60L : -1;
         ttg_sample = now;
     }
@@ -309,7 +310,7 @@ static void publish_runtime(const vd_parser_t *frame, time_t now, double tapo_w)
     publish_seconds("experimental.battery.runtime.native", native_seconds);
     if (!load_runtime) {
         /* Keep the original TTG-only publication cadence. */
-        if (ttg) publish_seconds("battery.runtime", native_seconds);
+        if (parsed_ttg) publish_seconds("battery.runtime", native_seconds);
         return;
     }
 

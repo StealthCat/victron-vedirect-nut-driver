@@ -79,11 +79,16 @@ tapo_power_file = {meter}
               "ups.realpower": "720.0", "experimental.battery.runtime.source": "victron-dc"})
         check("native low runtime wins", ob.replace("14400", "2"),
               {"ups.status": "OB LB", "battery.runtime": "120"})
+        check("short projection alone must not set LB", ob.replace("800\r\nTTG", "601\r\nTTG"),
+              {"ups.status": "OB", "battery.runtime.low": "300", "battery.charge": "60.1",
+               "experimental.battery.runtime.to_low": "18"})
         check("at threshold", ob.replace("800\r\nTTG", "600\r\nTTG"),
-              {"ups.status": "OB", "experimental.battery.runtime.to_low": "0"})
+              {"ups.status": "OB", "battery.charge": "60.0", "experimental.battery.runtime.to_low": "0"})
         check("below threshold", "I\t-20000\r\nP\t-250\r\nSOC\t590\r\nTTG\t14400",
               {"ups.status": "OB LB", "battery.runtime": "43499",
                "experimental.battery.runtime.core": "36126"})
+        check("restore utility and Tapo", ol, {"ups.status": "OL", "battery.runtime": "23040",
+              "experimental.battery.runtime.source": "tapo-ac"})
     finally:
         for process in reversed(processes):
             process.terminate()

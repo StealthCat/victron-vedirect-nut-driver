@@ -1,10 +1,9 @@
 # `victron-vedirect` — NUT driver for Victron SmartShunt
 
 
-**Version 0.5.1** fixes missing SmartShunt watts during
-[optional TP-Link Tapo P115](#optional-tp-link-tapo-p115) failover.
-Existing installations keep their Victron-only behavior unless configured
-to use the plug.
+**Version 0.6.0** adds [optional load-based runtime](#load-based-runtime).
+Native SmartShunt time-to-go (TTG) remains the default. See the
+[upgrade and rollback instructions](#upgrading-and-rolling-back) before enabling it.
 
 **Version 0.3.0:** fixed battery-capacity semantics: `battery.capacity.nominal` is rated/design Ah, `battery.capacity` is actual full-charge Ah, and live remaining Ah is published separately as `experimental.battery.capacity.remaining`.
 This is an experimental native Network UPS Tools (NUT) serial driver for
@@ -36,7 +35,8 @@ standard NUT battery variables that `upsc`, `upsd`, and `upsmon` can consume.
 | configured actual capacity | `battery.capacity` | Ah; defaults to design capacity |
 | `SOC` × actual capacity | `experimental.battery.capacity.remaining` | live remaining Ah |
 | `CE` | `experimental.battery.consumed_ah` | mAh -> signed Ah |
-| `TTG` | `battery.runtime` | minutes -> seconds |
+| `TTG` or load model | `battery.runtime` | seconds available to NUT |
+| `TTG` | `experimental.battery.runtime.native` | fresh native TTG in seconds |
 | `T` | `battery.temperature` | degrees C |
 | `BMV` | `device.model`, `ups.model` | text |
 | `SER#` | `device.serial`, `ups.serial` | text |
@@ -73,6 +73,82 @@ If `publish_raw` is enabled, the driver additionally exposes received fields
 under `experimental.ve-direct.*` (characters unsuitable for a variable name
 are replaced with `_`).
 
+
+## Load-based runtime
+
+On utility power the shunt may see a few watts while the AC equipment draws
+hundreds. Native TTG can then show ten days. Enable the model only if the
+plug measures the entire protected AC load and the bank settings are correct.
+Keep the existing `ignorelb`, charge and runtime thresholds, current deadband
+and shutdown policy. For a 12.8 V, 400 Ah bank with an existing 60% server
+threshold and about 500 W of switchable load, add these settings under
+`[victron]`. The 10% reserve here is an example for planning.
+
+    runtime_mode = load
+    inverter_efficiency = 0.90
+    runtime_shed_watts = 500
+    runtime_reserve_soc = 10
+
+Verify the existing `default.battery.voltage.nominal = 12.8`,
+`battery_capacity_ah = 400` and `tapo_power_file`. Set
+`battery_actual_capacity_ah` to the measured full capacity if known.
+The driver uses the effective NUT `battery.charge.low` automatically.
+An existing 60% threshold stays at 60%. Do not replace your configuration
+with the generic sample, which illustrates a different threshold.
+
+### Standard runtime and low battery
+
+* `runtime_mode = native` (default) publishes the SmartShunt TTG in seconds.
+  The diagnostic `experimental.battery.runtime.native` reports fresh TTG
+  in either mode. Negative TTG means unknown. Zero is a valid low reading.
+* In `load` mode, usable energy for the **constant-load** model is
+  actual Ah × nominal volts × SOC / 100. On inferred `OL` the projected
+  battery draw is fresh positive Tapo AC watts divided by inverter efficiency.
+  The idle shunt reading is never substituted for a missing AC measurement.
+  On inferred `OB`, use the magnitude of negative shunt `P`, otherwise
+  same-block positive voltage × discharge current. DC draw already includes
+  inverter losses. The plug can still supply `ups.realpower` on battery.
+* `battery.runtime` is the **shorter** of the modeled seconds to 0% at
+  unchanged load and a valid native TTG. Use the only available value if
+  one is missing. With neither, remove the variable. Read
+  `experimental.battery.runtime.source` for `tapo-ac`, `victron-dc`,
+  `native` or `unavailable`. Native fallback on mains may again reflect
+  the idle shunt. With `status_mode = none` there is no inferred source
+  for modeling, so only native TTG is used.
+* Model inputs expire after five seconds. A live block needs valid current
+  and SOC together. History blocks do not extend their age. Serial loss
+  invalidates the samples. Zero, negative, missing or expired plug watts
+  disable AC estimates. All calculated seconds round down.
+* NUT still compares charge and standard runtime against their own low
+  thresholds. A shorter load estimate can reach `battery.runtime.low`
+  earlier than native TTG. Longer estimates cannot override a shorter TTG.
+  Only NUT decides when to assert `LB`. The driver neither changes OL/OB
+  inference nor shuts servers down. Do not override `battery.runtime` if
+  you want the driver to supply it.
+
+### Planning values in seconds
+
+These values require a valid load estimate and a whole-number charge threshold
+in (0, 100]. They model the SOC boundary, not the exact time of a shutdown.
+Runtime-low, other protection or actual load changes can intervene earlier.
+
+| NUT variable | Meaning |
+|---|---|
+| `experimental.battery.runtime.to_low` | Time at present load from current SOC to `battery.charge.low`. Zero at or below that SOC. |
+| `experimental.battery.runtime.core` | Above the threshold, duration from the threshold to reserve after removing the configured AC watts. At or below the threshold, duration from current SOC to reserve using the observed load without subtracting the servers again. Zero at or below reserve. |
+
+For core runtime, subtract shed AC watts / efficiency from the modeled or
+measured DC draw only above the threshold. The result is a duration for the
+second stage alone. Neither stage is added to standard runtime or used as a
+shutdown trigger. No server state is sensed. If the measured load already
+excludes the servers above the threshold, disable shedding in the model.
+Inverter idle draw, battery aging, temperature and cutoff voltage can reduce
+actual runtime. Use a measured, conservative efficiency and capacity.
+
+For example, 400 Ah × 12.8 V at 100% gives 5,120 Wh. With 720 W AC and 90%
+efficiency the projected draw is 800 W DC. If native TTG is 864,000 s, NUT
+reports 23,040 s (6 h 24 min), with 9,216 s to 60%. The remaining 220 W AC
+would run for about 37,701 s (10 h 28 min) from 60% to a 10% reserve.
 
 ## Serial freshness / outage-latency behavior
 
@@ -262,6 +338,33 @@ The helper retries automatically. Check `journalctl -u victron-tapo.service -n 2
 and `upsc victron@localhost experimental.power.source`. If the plug still
 reports an unsupported protocol, leave the driver on Victron fallback.
 
+## Upgrading and rolling back
+
+For a 0.5.1 installation, save the running driver binary and `ups.conf`
+with permissions intact. Record `upsc victron@localhost` before the change.
+In the **existing configured NUT build tree**, preserve the original paths,
+user, group and build options. From the updated driver checkout run the
+following with `NUT_SRC` set to that tree.
+
+    ./run-parser-tests.sh
+    ./install-into-nut-source.sh "$NUT_SRC"
+    make -C "$NUT_SRC/drivers" victron-vedirect
+    "$NUT_SRC/drivers/victron-vedirect" -V
+
+Use the existing deployment process to replace only the native driver binary.
+The P115 helper is unchanged from 0.5.1. Add the four runtime settings above,
+then restart only the Victron driver instance during a maintenance window.
+Check the running version, effective thresholds, selected sources and runtimes.
+
+    upsc victron@localhost | grep -E '^(driver.version.internal|ups.status|ups.realpower|battery.charge|battery.runtime|experimental.power.source|experimental.battery.runtime)'
+
+Expect 0.6.0 and unchanged thresholds. To disable the model, set
+`runtime_mode = native` and restart the instance. For a binary rollback,
+restore **both** the saved 0.5.1 configuration and the matching driver
+before restarting. The older driver rejects the new options. Recheck the
+version, thresholds, status and native TTG. No service or outlet switching
+is needed on the Tapo side.
+
 ### Upgrading from 0.5.0
 
 Update this repository and repeat the [driver installation](#install-into-nut-285-source)
@@ -288,6 +391,13 @@ Refresh the helper and check both the running driver version and the load.
 - `max_load_watts=<W>` — full-load inverter rating used to calculate
   `ups.load`; default `2000` W.
 - `tapo_power_file=<path>` — optional local P115 sample file. Omit for Victron only.
+- `runtime_mode=native|load` — defaults to native. Load mode requires a
+  positive nominal battery voltage and positive capacity.
+- `inverter_efficiency` — finite AC/DC ratio above 0 and at most 1, default 0.90.
+- `runtime_shed_watts` — nonnegative AC watts. Default 0 disables the core
+  estimate. Nonpositive remaining load also suppresses it.
+- `runtime_reserve_soc` — core-only reserve percentage in [0, 100), default 0.
+  A reserve at or above the charge threshold suppresses the core estimate.
 - `publish_raw` — expose raw VE.Direct fields as experimental NUT variables.
 - `rs232_power` — assert DTR and RTS for the isolated Victron RS-232 adapter.
   Normally unnecessary for VE.Direct-to-USB.
@@ -303,6 +413,11 @@ and the independence of serial status. To test the optional helper with
 python-kasa installed, run the following from the repository root.
 
     python3 -B -m unittest discover -s tests -v
+
+CI builds NUT 2.8.5 and runs `python3 tests/nut-integration.py /path/to/nut`
+as an unprivileged user. It feeds a pseudo-terminal and checks the built
+driver through an isolated loopback `upsd` and `upsc`. It never starts
+`upsmon` or contacts a physical UPS.
 
 ## Power-off behavior
 

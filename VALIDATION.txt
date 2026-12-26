@@ -1,3 +1,14 @@
+Validation for v0.6.0
+=====================
+1. Strict C99 simulated driver tests cover native compatibility, capacity,
+   efficiency, configuration errors, threshold boundaries, reserve, zero and
+   missing inputs, history blocks, expiry and serial recovery.
+2. The Linux workflow builds upstream NUT 2.8.5 with the installer and
+   checks the actual driver via a pseudo-terminal, upsd and upsc. The test
+   uses a 60% charge threshold and 300-second runtime threshold.
+3. No physical outage, battery discharge, server shutdown, Raspberry Pi
+   installation or deployed inverter efficiency has been tested here.
+
 Validation performed for v0.5.1
 ================================
 1. Reproduced the v0.5.0 power deletion with a checksum-valid history block

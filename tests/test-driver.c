@@ -136,6 +136,8 @@ static void test_runtime(void)
     sample("720000\n", 0);
     estimate(ol, "864000", "", "", "");
     assert(!strcmp(native, "864000"));
+    estimate("TTG\t---", "864000", "", "", "");
+    assert(!*native);
     estimate("TTG\t-1", "", "", "", "");
     mode = "load";
     threshold = "60";
@@ -162,6 +164,10 @@ static void test_runtime(void)
     estimate(ol, "864000", "native", "", "");
     sample("500000\n", 0);
     estimate(ol, "33177", "tapo-ac", "13271", "");
+    sample("400000\n", 0);
+    estimate(ol, "41472", "tapo-ac", "16588", "");
+    sample("-2000\n", 0);
+    estimate(ol, "864000", "native", "", "");
     sample("720000\n", 0);
     estimate(ob, "14745", "victron-dc", "3686", "20736");
     assert(!strcmp(status, "OB") && !strcmp(power, "720.0"));
@@ -173,11 +179,15 @@ static void test_runtime(void)
              "120", "native", "3686", "20736");
     estimate("TTG\t0", "0", "native", "3686", "20736");
     estimate("I\t-80000\r\nSOC\t500\r\nTTG\t12", "720", "native", "", "");
+    estimate("I\t-80000\r\nP\t0\r\nSOC\t500\r\nTTG\t-1", "", "unavailable", "", "");
+    estimate("I\t-80000\r\nP\t100\r\nSOC\t500\r\nTTG\t-1", "", "unavailable", "", "");
     estimate("I\t-80000\r\nP\t-1000\r\nSOC\t---\r\nTTG\t-1", "", "unavailable", "", "");
     estimate("I\t-20000\r\nP\t-250\r\nSOC\t600", "44236", "victron-dc", "0", "36864");
     estimate("I\t-20000\r\nP\t-250\r\nSOC\t500", "36864", "victron-dc", "0", "29491");
     estimate("I\t-20000\r\nP\t-250\r\nSOC\t50", "3686", "victron-dc", "0", "0");
     threshold = NULL;
+    estimate(ob, "14745", "victron-dc", "", "");
+    threshold = "invalid";
     estimate(ob, "14745", "victron-dc", "", "");
     threshold = "5";
     estimate(ol, "864000", "native", "", "");
