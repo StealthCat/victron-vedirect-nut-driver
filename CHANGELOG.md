@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- Fixed Victron failover when a history block follows a live power block.
+  Retain the latest Victron watts for up to five seconds, including while
+  the P115 is online. Clear the saved reading on serial loss.
+- Report the unsupported encryption type and Tapo app setting in the helper log.
+
 ## 0.5.0
 
 - Added optional read-only TP-Link Tapo P115 metering for `ups.realpower` and `ups.load`.

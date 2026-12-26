@@ -1,9 +1,10 @@
 # `victron-vedirect` — NUT driver for Victron SmartShunt
 
 
-**Version 0.5.0** adds [optional TP-Link Tapo P115 metering](#optional-tp-link-tapo-p115)
-with automatic failover to the SmartShunt. Existing installations keep their
-Victron-only behavior unless configured to use the plug.
+**Version 0.5.1** fixes missing SmartShunt watts during
+[optional TP-Link Tapo P115](#optional-tp-link-tapo-p115) failover.
+Existing installations keep their Victron-only behavior unless configured
+to use the plug.
 
 **Version 0.3.0:** fixed battery-capacity semantics: `battery.capacity.nominal` is rated/design Ah, `battery.capacity` is actual full-charge Ah, and live remaining Ah is published separately as `experimental.battery.capacity.remaining`.
 This is an experimental native Network UPS Tools (NUT) serial driver for
@@ -229,8 +230,12 @@ P115 reading, including **0 W**, even when the battery is charging. Wi-Fi
 requests run separately from the serial driver.
 
 * On a failed meter request (two-second timeout), the helper removes the
-  sample. The next valid frame uses the SmartShunt. A missing, malformed,
+  sample. The next valid block uses the SmartShunt. A missing, malformed,
   future-dated or five-second-old sample also triggers fallback.
+* Separate VE.Direct history blocks can omit live power fields. While the
+  plug is configured, the driver tracks the latest usable Victron watts
+  even when the plug is online. History blocks do not reset the five-second
+  expiry. A stale serial connection discards the saved measurement.
 * The helper reconnects automatically. The next valid frame with a fresh
   sample switches back to `tapo`. If neither source provides a usable load,
   the driver clears both load values and reports `unavailable`.
@@ -242,6 +247,35 @@ To test failover without interrupting the load, stop `victron-tapo.service`
 and check for `victron` with `upsc`. Start the service again and check for
 `tapo`. If it stays on `victron`, check `journalctl -u victron-tapo.service`,
 LAN reachability, credentials and file access from the NUT service account.
+
+### Troubleshooting P115 discovery
+
+`UnsupportedEncryptionError` happens during discovery, before the helper
+can check your password. Version 0.5.1 logs the reported protocol.
+[python-kasa 0.13.0](https://github.com/python-kasa/python-kasa/blob/0.13.0/SUPPORTED.md)
+does not support TPAP. Some firmware can offer a compatible protocol
+through **Me → Third-Party Services → Third-Party Compatibility** in the
+Tapo app. Review [TP-Link's security considerations](https://www.tp-link.com/us/support/faq/4416/)
+before enabling it. Compatibility varies by firmware.
+
+The helper retries automatically. Check `journalctl -u victron-tapo.service -n 20`
+and `upsc victron@localhost experimental.power.source`. If the plug still
+reports an unsupported protocol, leave the driver on Victron fallback.
+
+### Upgrading from 0.5.0
+
+Update this repository and repeat the [driver installation](#install-into-nut-285-source)
+using the same configured NUT source tree and installation paths. Rebuild
+and install the native driver, then restart the Victron driver instance.
+Updating the Python helper alone cannot fix the missing watts.
+
+Refresh the helper and check both the running driver version and the load.
+
+    sudo install -m 0644 tapo/tapo_power.py /opt/victron-tapo/
+    sudo systemctl restart victron-tapo.service
+    upsc victron@localhost driver.version.internal
+    upsc victron@localhost experimental.power.source
+    upsc victron@localhost ups.realpower
 
 ## Driver-specific options
 
