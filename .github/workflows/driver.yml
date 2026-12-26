@@ -1,0 +1,30 @@
+name: Driver tests
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Parser, driver and P115 tests
+        run: |
+          ./run-parser-tests.sh
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install python-kasa==0.13.0
+          "$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s tests -v
+      - name: Build with NUT 2.8.5
+        run: |
+          git clone --depth 1 --branch v2.8.5 https://github.com/networkupstools/nut.git "$RUNNER_TEMP/nut"
+          test "$(git -C "$RUNNER_TEMP/nut" rev-parse HEAD)" = 0e051f9f6853e9ae0087b388b70840c9651a5eed
+          ./install-into-nut-source.sh "$RUNNER_TEMP/nut"
+          cd "$RUNNER_TEMP/nut"
+          ./autogen.sh
+          ./configure --with-drivers=victron-vedirect --with-user="$(id -un)" --with-group="$(id -gn)" \
+            --without-docs --without-ssl --without-usb --without-snmp --without-modbus
+          make -j2
+      - name: Exercise the native driver through upsd and upsc
+        run: python3 tests/nut-integration.py "$RUNNER_TEMP/nut"

@@ -18,6 +18,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,7 @@
 #include <unistd.h>
 
 #define DRIVER_NAME "Victron SmartShunt VE.Direct driver"
-#define DRIVER_VERSION "0.5.1"
+#define DRIVER_VERSION "0.6.0"
 #define POWER_EXPIRY_SECONDS 5
 #define READ_CHUNK 512
 #define READ_INITIAL_ATTEMPTS 12
@@ -54,6 +55,12 @@ static int status_inferred = 1;
 static int publish_raw = 0;
 static int have_last_current = 0;
 static double last_current_a = 0.0;
+static int load_runtime;
+static double nominal_voltage, inverter_efficiency, shed_watts, reserve_soc;
+static time_t runtime_sample, ttg_sample;
+static double runtime_soc, discharge_watts;
+static int runtime_ob;
+static long native_seconds;
 
 static int parse_long_value(const char *s, long *out)
 {
@@ -186,12 +193,12 @@ static int victron_watts(const vd_parser_t *frame, double *watts)
     return 1;
 }
 
-static void publish_load_values(const vd_parser_t *frame)
+/* Return fresh plug watts independently of the displayed fallback load. */
+static double publish_load_values(const vd_parser_t *frame, time_t now)
 {
-    double load_w;
+    double load_w, tapo_w = -1;
     int have_victron = victron_watts(frame, &load_w);
     if (tapo_power_file) {
-        time_t now = time(NULL);
         /* History blocks contain no live watts. Keep the last complete
          * measurement even while Tapo is active, without refreshing its age. */
         if (have_victron) {
@@ -199,6 +206,7 @@ static void publish_load_values(const vd_parser_t *frame)
             last_victron_sample = now;
         }
         if (read_tapo_watts(now, &load_w)) {
+            tapo_w = load_w;
             dstate_setinfo("experimental.power.source", "tapo");
         } else if (have_victron || power_is_fresh(now, last_victron_sample)) {
             load_w = last_victron_watts;
@@ -207,14 +215,15 @@ static void publish_load_values(const vd_parser_t *frame)
             dstate_delinfo("ups.realpower");
             dstate_delinfo("ups.load");
             dstate_setinfo("experimental.power.source", "unavailable");
-            return;
+            return tapo_w;
         }
     } else if (!have_victron) {
-        return;
+        return tapo_w;
     }
     dstate_setinfo("ups.realpower", "%.1f", load_w);
     dstate_setinfo("ups.realpower.nominal", "%.0f", max_load_watts);
     dstate_setinfo("ups.load", "%.1f", (load_w / max_load_watts) * 100.0);
+    return tapo_w;
 }
 
 static void publish_battery_values(const vd_parser_t *frame)
@@ -241,13 +250,99 @@ static void publish_battery_values(const vd_parser_t *frame)
     }
     s = vd_frame_get(frame, "CE");
     if (parse_long_value(s, &v)) dstate_setinfo("experimental.battery.consumed_ah", "%.1f", (double)v / 1000.0);
-    s = vd_frame_get(frame, "TTG");
-    if (parse_long_value(s, &v)) {
-        if (v >= 0) dstate_setinfo("battery.runtime", "%ld", v * 60L);
-        else dstate_delinfo("battery.runtime");
-    }
     s = vd_frame_get(frame, "T");
     if (parse_long_value(s, &v)) dstate_setinfo("battery.temperature", "%ld", v);
+}
+
+/* -1 means unavailable. Zero is a valid empty battery or reached target. */
+static long runtime_seconds(double percent, double dc_watts)
+{
+    double seconds;
+    if (!(dc_watts > 0) || !isfinite(dc_watts)) return -1;
+    if (percent <= 0) return 0;
+    seconds = battery_actual_capacity_ah * nominal_voltage * percent * 36.0 / dc_watts;
+    if (!isfinite(seconds) || seconds > INT_MAX) return -1;
+    return (long)seconds;
+}
+
+static void publish_seconds(const char *name, long seconds)
+{
+    if (seconds >= 0) dstate_setinfo(name, "%ld", seconds);
+    else dstate_delinfo(name);
+}
+
+/* Do not combine current from one live block with SOC or watts from another.
+ * History-only blocks can reuse a complete, unexpired sample. */
+static void update_runtime_sample(const vd_parser_t *frame, time_t now)
+{
+    const char *i = vd_frame_get(frame, "I");
+    const char *soc = vd_frame_get(frame, "SOC");
+    const char *p = vd_frame_get(frame, "P");
+    long ma, permille, w, mv;
+    if (!i && !soc && !p) return;
+    runtime_sample = 0;
+    if (!parse_long_value(i, &ma) || !parse_long_value(soc, &permille) ||
+        permille < 0 || permille > 1000) return;
+    runtime_soc = (double)permille / 10.0;
+    runtime_ob = (double)ma / 1000.0 < -current_deadband_a;
+    if (runtime_ob) {
+        if (parse_long_value(p, &w) && w < 0)
+            discharge_watts = -(double)w;
+        else if (parse_long_value(vd_frame_get(frame, "V"), &mv) && mv > 0)
+            discharge_watts = -(double)ma * (double)mv / 1000000.0;
+        else return;
+    }
+    runtime_sample = now;
+}
+
+static void publish_runtime(const vd_parser_t *frame, time_t now, double tapo_w)
+{
+    const char *ttg = vd_frame_get(frame, "TTG");
+    const char *source = "unavailable";
+    long minutes, standard = -1, to_low = -1, core = -1;
+    int parsed_ttg = parse_long_value(ttg, &minutes);
+    if (ttg) {
+        native_seconds = parsed_ttg && minutes >= 0 &&
+                         minutes <= INT_MAX / 60 ? minutes * 60L : -1;
+        ttg_sample = now;
+    }
+    if (!power_is_fresh(now, ttg_sample)) native_seconds = -1;
+    publish_seconds("experimental.battery.runtime.native", native_seconds);
+    if (!load_runtime) {
+        /* Keep the original TTG-only publication cadence. */
+        if (parsed_ttg) publish_seconds("battery.runtime", native_seconds);
+        return;
+    }
+
+    update_runtime_sample(frame, now);
+    if (status_inferred && power_is_fresh(now, runtime_sample)) {
+        double dc_w = runtime_ob ? discharge_watts : tapo_w / inverter_efficiency;
+        double low = parse_nonnegative_double_or(dstate_getinfo("battery.charge.low"), -1);
+        standard = runtime_seconds(runtime_soc, dc_w);
+        if (standard >= 0) {
+            source = runtime_ob ? "victron-dc" : "tapo-ac";
+            if (low > 0 && low <= 100 && floor(low) == low) {
+                to_low = runtime_seconds(runtime_soc - low, dc_w);
+                if (shed_watts > 0 && reserve_soc < low) {
+                    /* Once at/below the threshold the measured load may
+                     * already exclude the servers. Never subtract twice. */
+                    double core_w = runtime_soc > low ?
+                        dc_w - shed_watts / inverter_efficiency : dc_w;
+                    core = runtime_seconds(fmin(runtime_soc, low) - reserve_soc, core_w);
+                }
+            }
+        }
+    }
+    /* NUT's ignorelb checks battery.runtime. Never extend a shorter TTG,
+     * including zero, or feed either staged projection to status_commit. */
+    if (native_seconds >= 0 && (standard < 0 || native_seconds < standard)) {
+        standard = native_seconds;
+        source = "native";
+    }
+    publish_seconds("battery.runtime", standard);
+    dstate_setinfo("experimental.battery.runtime.source", "%s", source);
+    publish_seconds("experimental.battery.runtime.to_low", to_low);
+    publish_seconds("experimental.battery.runtime.core", core);
 }
 
 static void publish_status(void)
@@ -261,9 +356,12 @@ static void publish_status(void)
 
 static void apply_frame(const vd_parser_t *frame)
 {
+    time_t now = time(NULL);
+    double tapo_w;
     publish_identity(frame);
     publish_battery_values(frame);
-    publish_load_values(frame);
+    tapo_w = publish_load_values(frame, now);
+    publish_runtime(frame, now, tapo_w);
     publish_raw_fields(frame);
     publish_status();
     dstate_dataok();
@@ -348,6 +446,8 @@ void upsdrv_updateinfo(void)
         if (r < 0) upslogx(LOG_WARNING, "VE.Direct serial read failed");
         else upsdebugx(1, "No complete valid VE.Direct block received in polling window");
         last_victron_sample = 0;
+        runtime_sample = ttg_sample = 0;
+        native_seconds = -1;
         dstate_datastale();
     }
 }
@@ -365,6 +465,10 @@ void upsdrv_help(void)
     printf("  current_deadband=<amps>     threshold for charging/discharging and inferred OB (default 0.5)\n");
     printf("  max_load_watts=<watts>      inverter full-load rating used for ups.load (default 2000)\n");
     printf("  tapo_power_file=<path>      prefer fresh P115 readings, falling back to Victron\n");
+    printf("  runtime_mode=native|load    native TTG (default) or conservative load estimate\n");
+    printf("  inverter_efficiency=<ratio> AC output / DC input in (0,1] (default 0.90)\n");
+    printf("  runtime_shed_watts=<W>      AC watts removed at charge.low (default 0 disables core estimate)\n");
+    printf("  runtime_reserve_soc=<%%>     reserve for core estimate only (default 0)\n");
     printf("  battery_capacity_ah=<Ah>    design/rated bank capacity (default 400)\n");
     printf("  battery_actual_capacity_ah=<Ah> actual full-charge capacity; defaults to design capacity\n");
     printf("  publish_raw                 publish experimental.ve-direct.* telemetry\n");
@@ -379,10 +483,47 @@ void upsdrv_makevartable(void)
     addvar(VAR_VALUE, "current_deadband", "Current threshold in amperes (default 0.5)");
     addvar(VAR_VALUE, "max_load_watts", "Inverter full-load rating in watts for ups.load (default 2000)");
     addvar(VAR_VALUE, "tapo_power_file", "Local milliwatt file from the optional Tapo P115 helper");
+    addvar(VAR_VALUE, "runtime_mode", "Runtime from native TTG (default) or load");
+    addvar(VAR_VALUE, "inverter_efficiency", "AC output divided by DC input (default 0.90)");
+    addvar(VAR_VALUE, "runtime_shed_watts", "AC load removed at battery.charge.low (default 0)");
+    addvar(VAR_VALUE, "runtime_reserve_soc", "Reserve percentage for the core estimate only (default 0)");
     addvar(VAR_VALUE, "battery_capacity_ah", "Design/rated battery-bank capacity in Ah (default 400)");
     addvar(VAR_VALUE, "battery_actual_capacity_ah", "Actual full-charge battery-bank capacity in Ah; defaults to design capacity");
     addvar(VAR_FLAG, "publish_raw", "Publish experimental.ve-direct.* raw fields");
     addvar(VAR_FLAG, "rs232_power", "Assert DTR and RTS for Victron VE.Direct-to-RS232 adapter");
+}
+
+static double runtime_option(const char *name, double fallback)
+{
+    const char *s = getval(name);
+    double value = s ? parse_nonnegative_double_or(s, -1) : fallback;
+    if (value < 0) fatalx(EXIT_FAILURE, "%s must be a finite nonnegative number", name);
+    return value;
+}
+
+static void init_runtime(void)
+{
+    const char *mode = getval("runtime_mode");
+    runtime_sample = ttg_sample = 0;
+    native_seconds = -1;
+    load_runtime = mode && !strcasecmp(mode, "load");
+    if (mode && !load_runtime && strcasecmp(mode, "native"))
+        fatalx(EXIT_FAILURE, "runtime_mode must be native or load");
+    inverter_efficiency = runtime_option("inverter_efficiency", 0.90);
+    shed_watts = runtime_option("runtime_shed_watts", 0);
+    reserve_soc = runtime_option("runtime_reserve_soc", 0);
+    if (inverter_efficiency <= 0 || inverter_efficiency > 1)
+        fatalx(EXIT_FAILURE, "inverter_efficiency must be greater than 0 and at most 1");
+    if (reserve_soc >= 100)
+        fatalx(EXIT_FAILURE, "runtime_reserve_soc must be less than 100");
+    if (!load_runtime) return;
+    nominal_voltage = parse_positive_double_or(dstate_getinfo("battery.voltage.nominal"), 0);
+    if (!nominal_voltage)
+        fatalx(EXIT_FAILURE, "runtime_mode=load requires positive default.battery.voltage.nominal");
+    if (!runtime_option("battery_capacity_ah", battery_capacity_ah) ||
+        !runtime_option("battery_actual_capacity_ah", battery_actual_capacity_ah) ||
+        !isfinite(battery_actual_capacity_ah * nominal_voltage))
+        fatalx(EXIT_FAILURE, "runtime_mode=load requires positive, finite battery capacity");
 }
 
 void upsdrv_initups(void)
@@ -402,6 +543,7 @@ void upsdrv_initups(void)
     last_victron_sample = 0;
     battery_capacity_ah = parse_positive_double_or(getval("battery_capacity_ah"), 400.0);
     battery_actual_capacity_ah = parse_positive_double_or(getval("battery_actual_capacity_ah"), battery_capacity_ah);
+    init_runtime();
     publish_raw = testvar("publish_raw") ? 1 : 0;
     upsfd = ser_open(device_path);
     ser_set_speed(upsfd, device_path, B19200);

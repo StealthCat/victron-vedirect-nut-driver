@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- Added opt-in load-based runtime with native TTG fallback and ceiling.
+- Added diagnostics for native seconds, runtime source, time to the existing
+  charge threshold and separate core-network runtime to a planning reserve.
+- Added regression tests and CI with a NUT 2.8.5 pseudo-terminal and upsc.
+
 ## 0.5.1
 
 - Fixed Victron failover when a history block follows a live power block.

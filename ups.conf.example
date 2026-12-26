@@ -36,6 +36,14 @@
     # Missing or expired readings automatically fall back to the SmartShunt.
     # tapo_power_file = /run/victron-tapo/power_mw
 
+    # Optional load model. Keep the site's existing battery.charge.low.
+    # OL uses the plug, OB uses shunt discharge. A shorter native TTG wins.
+    # The last two options affect only the experimental core projection.
+    # runtime_mode = load
+    # inverter_efficiency = 0.90
+    # runtime_shed_watts = 500
+    # runtime_reserve_soc = 10
+
     # Optional troubleshooting telemetry:
     # publish_raw
 
