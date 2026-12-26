@@ -1,7 +1,9 @@
 # `victron-vedirect` — NUT driver for Victron SmartShunt
 
 
-**Version 0.4.0:** fixes serial receive latency. The driver now consumes every byte returned by `ser_get_buf()`, preserves partial trailing frames across polls, processes all complete frames in a read, drains bytes already queued after the first valid frame, and leaves NUT with the newest valid VE.Direct telemetry. It also shortens the initial receive window from about 2.0 s to about 1.2 s.
+**Version 0.5.0** adds [optional TP-Link Tapo P115 metering](#optional-tp-link-tapo-p115)
+with automatic failover to the SmartShunt. Existing installations keep their
+Victron-only behavior unless configured to use the plug.
 
 **Version 0.3.0:** fixed battery-capacity semantics: `battery.capacity.nominal` is rated/design Ah, `battery.capacity` is actual full-charge Ah, and live remaining Ah is published separately as `experimental.battery.capacity.remaining`.
 This is an experimental native Network UPS Tools (NUT) serial driver for
@@ -20,12 +22,13 @@ standard NUT battery variables that `upsc`, `upsd`, and `upsmon` can consume.
 
 ## NUT variables published
 
-| VE.Direct | NUT variable | Conversion |
+| Source | NUT variable | Conversion |
 |---|---|---|
 | `V` | `battery.voltage` | mV -> V |
 | `I` | `battery.current` | mA -> A, signed |
-| `P` (preferred), or `V` x `I` | `ups.realpower` | discharge power in W |
-| `P` (preferred), or `V` x `I` | `ups.load` | discharge W / `max_load_watts` x 100 |
+| Optional P115, then `P` or `V` x `I` | `ups.realpower` | AC load or battery discharge in W |
+| Same source as `ups.realpower` | `ups.load` | selected W / `max_load_watts` x 100 |
+| With P115 configured | `experimental.power.source` | `tapo`, `victron` or `unavailable` |
 | configured rating | `ups.realpower.nominal` | defaults to 2000 W |
 | `SOC` | `battery.charge` | per-mille -> percent |
 | configured design capacity | `battery.capacity.nominal` | Ah |
@@ -44,12 +47,12 @@ standard NUT battery variables that `upsc`, `upsd`, and `upsmon` can consume.
 
 ### UPS load calculation
 
-`ups.load` represents the percentage of the inverter's configured full-load
-rating currently being supplied from the battery bank. The default is 2000 W:
+`ups.load` represents a percentage of the inverter's configured full-load
+rating. The default rating is 2000 W.
 
-    ups.load = discharge_watts / 2000 * 100
+    ups.load = ups.realpower / max_load_watts * 100
 
-The driver prefers the SmartShunt's `P` field. If `P` is unavailable, it
+When using the Victron reading, the driver prefers the SmartShunt's `P` field. If `P` is unavailable, it
 calculates watts from `V * I`. Only discharge power counts as UPS load; when
 the bank is charging or current is zero, `ups.load` is `0.0`. It also publishes
 that discharge power as `ups.realpower` and the configured rating as
@@ -61,10 +64,8 @@ For example, a 1000 W battery-side draw with `max_load_watts = 2000` produces:
     ups.realpower.nominal: 2000
     ups.load: 50.0
 
-Watts do not require a 12 V-to-120 V conversion: 1000 W on the DC side is
-1000 W of power before inverter losses. If you need estimated AC output power
-rather than battery-side input power, account for inverter efficiency outside
-this driver or adjust the rating/logic accordingly. Values above the configured
+The shunt measures battery power before inverter losses. A P115 measures
+the AC load connected to that plug. Values above the configured
 rating are intentionally allowed to exceed 100%, which makes overloads visible.
 
 If `publish_raw` is enabled, the driver additionally exposes received fields
@@ -180,6 +181,68 @@ Example:
         current_deadband = 0.5
         max_load_watts = 2000
 
+## Optional TP-Link Tapo P115
+
+Set up the plug in the Tapo app first. Reserve its LAN address and use a
+plug that measures the AC load you want NUT to report. The helper contacts
+that address directly using [python-kasa](https://python-kasa.readthedocs.io/en/stable/SUPPORTED.html).
+It only reads the meter and never switches the outlet.
+
+On a systemd host with Python 3.11+ and the rebuilt driver, run these
+commands from this repository. The example assumes NUT runs as `nut`.
+If your driver runs as a different user, change `User=` in the unit to match.
+
+    sudo python3 -m venv /opt/victron-tapo
+    sudo /opt/victron-tapo/bin/pip install 'python-kasa==0.13.0'
+    sudo install -m 0644 tapo/tapo_power.py /opt/victron-tapo/
+    sudo install -m 0644 tapo/victron-tapo.service /etc/systemd/system/
+    sudo touch /etc/nut/victron-tapo.env
+    sudo chmod 0600 /etc/nut/victron-tapo.env
+    sudoedit /etc/nut/victron-tapo.env
+
+Enter the plug address and your Tapo account credentials in that root-owned
+file. Keep credentials out of `ups.conf`, command lines and the repository.
+
+    TAPO_HOST=192.0.2.10
+    TAPO_USERNAME='your-email@example.com'
+    TAPO_PASSWORD='your-password'
+
+Add this line inside the Victron section of `ups.conf`.
+
+    tapo_power_file = /run/victron-tapo/power_mw
+
+Start the helper, then restart the Victron NUT driver using your system's
+usual service manager. Check the selected source and load with `upsc`.
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now victron-tapo.service
+    # Restart the NUT driver here to load the new ups.conf option.
+    upsc victron@localhost experimental.power.source
+    upsc victron@localhost ups.realpower
+    upsc victron@localhost ups.load
+
+### How failover works
+
+The helper polls roughly once per second and atomically replaces a local
+file containing integer milliwatts. Each valid VE.Direct frame uses a fresh
+P115 reading, including **0 W**, even when the battery is charging. Wi-Fi
+requests run separately from the serial driver.
+
+* On a failed meter request (two-second timeout), the helper removes the
+  sample. The next valid frame uses the SmartShunt. A missing, malformed,
+  future-dated or five-second-old sample also triggers fallback.
+* The helper reconnects automatically. The next valid frame with a fresh
+  sample switches back to `tapo`. If neither source provides a usable load,
+  the driver clears both load values and reports `unavailable`.
+* Expect a change in watts during failover. Battery discharge can be zero
+  on mains even while the AC load draws power. Battery data, inferred
+  `OL`/`OB` and the serial stale flag always come from the Victron.
+
+To test failover without interrupting the load, stop `victron-tapo.service`
+and check for `victron` with `upsc`. Start the service again and check for
+`tapo`. If it stays on `victron`, check `journalctl -u victron-tapo.service`,
+LAN reachability, credentials and file access from the NUT service account.
+
 ## Driver-specific options
 
 - `status_mode=inferred` — default; infer `OL`/`OB` from battery current.
@@ -190,18 +253,22 @@ Example:
 - `battery_actual_capacity_ah=<Ah>` — measured full-charge capacity after aging, published as `battery.capacity`. Defaults to `battery_capacity_ah`. Live remaining Ah is calculated as actual capacity × SOC and published as `experimental.battery.capacity.remaining`.
 - `max_load_watts=<W>` — full-load inverter rating used to calculate
   `ups.load`; default `2000` W.
+- `tapo_power_file=<path>` — optional local P115 sample file. Omit for Victron only.
 - `publish_raw` — expose raw VE.Direct fields as experimental NUT variables.
 - `rs232_power` — assert DTR and RTS for the isolated Victron RS-232 adapter.
   Normally unnecessary for VE.Direct-to-USB.
 
 ## Test
 
-The protocol parser is independent of NUT and can be compiled/tested with:
+Run the parser and simulated NUT driver tests without NUT or hardware.
 
     ./run-parser-tests.sh
 
-The included test builds a valid binary-checksum VE.Direct block, verifies
-field extraction, then corrupts a byte and verifies that the block is rejected.
+The driver tests cover source selection, failover, recovery, load calculations
+and the independence of serial status. To test the optional helper with
+python-kasa installed, run the following from the repository root.
+
+    python3 -B -m unittest discover -s tests -v
 
 ## Power-off behavior
 

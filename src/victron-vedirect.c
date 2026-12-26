@@ -17,14 +17,19 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #define DRIVER_NAME "Victron SmartShunt VE.Direct driver"
-#define DRIVER_VERSION "0.4.0"
+#define DRIVER_VERSION "0.5.0"
+#define TAPO_EXPIRY_SECONDS 5
 #define READ_CHUNK 512
 #define READ_INITIAL_ATTEMPTS 12
 #define READ_TIMEOUT_USEC 100000
@@ -40,6 +45,7 @@ upsdrv_info_t upsdrv_info = {
 static vd_parser_t parser;
 static double current_deadband_a = 0.5;
 static double max_load_watts = 2000.0;
+static const char *tapo_power_file;
 static double battery_capacity_ah = 400.0;
 static double battery_actual_capacity_ah = 400.0;
 static int status_inferred = 1;
@@ -125,7 +131,35 @@ static void publish_identity(const vd_parser_t *frame)
     if (pid && *pid) dstate_setinfo("ups.productid", "%s", pid);
 }
 
-static void publish_load_values(const vd_parser_t *frame)
+/* The helper atomically replaces a local file with decimal milliwatts and LF.
+ * Check the opened inode so replacement cannot refresh an older reading. */
+static int read_tapo_watts(double *watts)
+{
+    struct stat st;
+    char buf[16];
+    long mw;
+    time_t now;
+    int fd = open(tapo_power_file, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 2 || st.st_size > (off_t)sizeof(buf) ||
+        read(fd, buf, (size_t)st.st_size) != st.st_size) {
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    now = time(NULL);
+    if (now == (time_t)-1 || now < st.st_mtime ||
+        difftime(now, st.st_mtime) >= TAPO_EXPIRY_SECONDS) return 0;
+    if (buf[st.st_size - 1] != '\n') return 0;
+    buf[st.st_size - 1] = '\0';
+    if (strspn(buf, "0123456789") != (size_t)st.st_size - 1 ||
+        !parse_long_value(buf, &mw)) return 0;
+    *watts = (double)mw / 1000.0;
+    return 1;
+}
+
+static int victron_watts(const vd_parser_t *frame, double *watts)
 {
     const char *s_p = vd_frame_get(frame, "P");
     const char *s_v = vd_frame_get(frame, "V");
@@ -134,20 +168,34 @@ static void publish_load_values(const vd_parser_t *frame)
     int have_p = parse_long_value(s_p, &p_w_raw);
     int have_v = parse_long_value(s_v, &v_mv);
     int have_i = parse_long_value(s_i, &i_ma);
-    double load_w = 0.0;
-    int have_load = 0;
+    *watts = 0.0;
     if (have_i) {
         if (i_ma < 0) {
-            if (have_p) load_w = fabs((double)p_w_raw);
-            else if (have_v) load_w = ((double)v_mv / 1000.0) * ((double)(-i_ma) / 1000.0);
-            else return;
+            if (have_p) *watts = fabs((double)p_w_raw);
+            else if (have_v) *watts = ((double)v_mv / 1000.0) * (-(double)i_ma / 1000.0);
+            else return 0;
         }
-        have_load = 1;
     } else if (have_p) {
-        if (p_w_raw < 0) load_w = -(double)p_w_raw;
-        have_load = 1;
+        if (p_w_raw < 0) *watts = -(double)p_w_raw;
+    } else return 0;
+    return 1;
+}
+
+static void publish_load_values(const vd_parser_t *frame)
+{
+    double load_w;
+    int from_tapo = tapo_power_file && read_tapo_watts(&load_w);
+    if (!from_tapo && !victron_watts(frame, &load_w)) {
+        if (tapo_power_file) {
+            dstate_delinfo("ups.realpower");
+            dstate_delinfo("ups.load");
+            dstate_setinfo("experimental.power.source", "unavailable");
+        }
+        return;
     }
-    if (!have_load) return;
+    if (tapo_power_file) {
+        dstate_setinfo("experimental.power.source", "%s", from_tapo ? "tapo" : "victron");
+    }
     dstate_setinfo("ups.realpower", "%.1f", load_w);
     dstate_setinfo("ups.realpower.nominal", "%.0f", max_load_watts);
     dstate_setinfo("ups.load", "%.1f", (load_w / max_load_watts) * 100.0);
@@ -299,6 +347,7 @@ void upsdrv_help(void)
     printf("  status_mode=inferred|none   infer OL/OB from battery current, or publish no OL/OB\n");
     printf("  current_deadband=<amps>     threshold for charging/discharging and inferred OB (default 0.5)\n");
     printf("  max_load_watts=<watts>      inverter full-load rating used for ups.load (default 2000)\n");
+    printf("  tapo_power_file=<path>      prefer fresh P115 readings, falling back to Victron\n");
     printf("  battery_capacity_ah=<Ah>    design/rated bank capacity (default 400)\n");
     printf("  battery_actual_capacity_ah=<Ah> actual full-charge capacity; defaults to design capacity\n");
     printf("  publish_raw                 publish experimental.ve-direct.* telemetry\n");
@@ -312,6 +361,7 @@ void upsdrv_makevartable(void)
     addvar(VAR_VALUE, "status_mode", "OL/OB handling: inferred (default) or none");
     addvar(VAR_VALUE, "current_deadband", "Current threshold in amperes (default 0.5)");
     addvar(VAR_VALUE, "max_load_watts", "Inverter full-load rating in watts for ups.load (default 2000)");
+    addvar(VAR_VALUE, "tapo_power_file", "Local milliwatt file from the optional Tapo P115 helper");
     addvar(VAR_VALUE, "battery_capacity_ah", "Design/rated battery-bank capacity in Ah (default 400)");
     addvar(VAR_VALUE, "battery_actual_capacity_ah", "Actual full-charge battery-bank capacity in Ah; defaults to design capacity");
     addvar(VAR_FLAG, "publish_raw", "Publish experimental.ve-direct.* raw fields");
@@ -331,6 +381,7 @@ void upsdrv_initups(void)
     }
     current_deadband_a = parse_nonnegative_double_or(getval("current_deadband"), 0.5);
     max_load_watts = parse_positive_double_or(getval("max_load_watts"), 2000.0);
+    tapo_power_file = getval("tapo_power_file");
     battery_capacity_ah = parse_positive_double_or(getval("battery_capacity_ah"), 400.0);
     battery_actual_capacity_ah = parse_positive_double_or(getval("battery_actual_capacity_ah"), battery_capacity_ah);
     publish_raw = testvar("publish_raw") ? 1 : 0;

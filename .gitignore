@@ -1,1 +1,3 @@
 tests/test-parser
+__pycache__/
+victron-tapo.env

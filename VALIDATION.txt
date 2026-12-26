@@ -1,3 +1,17 @@
+Validation performed for v0.5.0
+================================
+1. Compiled the driver, parser and simulated NUT driver tests for Linux
+   (x86_64 musl, C99, -Wall -Wextra -Werror) with the test API stubs.
+2. Ran the parser and driver tests on Windows with Zig CC and local POSIX
+   compatibility headers. Verified P115 priority, zero watts, Victron P
+   and V x I fallback, malformed and expired samples, recovery, overload,
+   unavailable power, OL/OB and stale serial input.
+3. Ran the Python helper tests on Python 3.14 with python-kasa 0.13.0.
+   Simulated a meter timeout and reconnect. Also checked watt conversion
+   with simulated get_energy_usage and get_emeter_data responses.
+4. No physical P115, SmartShunt, installed NUT daemon or systemd service
+   was used in these tests. Follow the README to check a live installation.
+
 Validation performed before packaging v0.4.0
 ==============================================
 1. VE.Direct parser/stream regression tests compiled with:
